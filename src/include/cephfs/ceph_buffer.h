@@ -47,9 +47,11 @@ struct Fh;
  *
  * WRITE path for Ganesha ZC: @c ceph_bufferlist_alloc for Ceph-owned
  * page-aligned pages, fill via to_iovec, then ceph_ll_async_write.
+ * Required for unencrypted ObjectCacher dirty when client_oc is on.
  *
- * This is the C surface for zero-copy I/O (Filer → Objecter). Do not use
- * ceph_ll_io_info zerocopy/release fields.
+ * This is the C surface for zero-copy I/O (Filer→Objecter, or ObjectCacher
+ * when client_oc and caps allow). Do not use ceph_ll_io_info zerocopy/release
+ * fields.
  */
 typedef struct ceph_bufferlist ceph_bufferlist;
 
@@ -129,17 +131,18 @@ enum {
   (CEPH_LL_WRITE_FSYNC | CEPH_LL_WRITE_SYNCDATAONLY | CEPH_LL_WRITE_NOWAIT)
 
 /**
- * Zero-copy async read/write (ceph::ZeroCopyClient, Filer → Objecter only).
+ * Zero-copy async read/write (ceph::ZeroCopyClient).
  *
- * Requires @c client_oc=false on the mount: returns -EOPNOTSUPP when object
- * cache is enabled (the default). Presence of this API is advertised by
- * @c LIBCEPHFS_VER_MINOR >= 2 (see libcephfs.h)
+ * Data plane is Filer→Objecter, or ObjectCacher when client_oc and caps allow.
+ * Presence of this API (including ObjectCacher routing) is advertised by
+ * @c LIBCEPHFS_VER_MINOR >= 3 (see libcephfs.h).
  *
  * Bufferlists at this API are plaintext. On FSCrypt-enabled inodes the client
- * encrypts/decrypts internally (buffer copies); callers still put/fill
- * plaintext handles as usual. Concurrent async writes to one encrypted inode
- * are serialized in the client so FSCrypt read-modify-write of a block cannot
- * lose slices; plaintext ZC writes remain concurrent.
+ * encrypts/decrypts internally (buffer copies); ObjectCacher/OSD hold
+ * ciphertext. Callers still put/fill plaintext handles as usual.
+ * Concurrent async writes to one encrypted inode are serialized in the client
+ * so FSCrypt read-modify-write of a block cannot lose slices; plaintext ZC
+ * writes remain concurrent.
  *
  * Submit is asynchronous with respect to OSD data I/O, but the call itself
  * may block waiting on the MDS before returning — same as

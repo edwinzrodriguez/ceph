@@ -32,6 +32,7 @@
 #include "include/ceph_assert.h"
 #include "include/ceph_fs.h"
 #include "osdc/Filer.h"
+#include "osdc/ObjectCacher.h"
 #include "osdc/Objecter.h"
 
 #if defined(__linux__)
@@ -431,6 +432,91 @@ public:
   }
 };
 
+/**
+ * ObjectCacher read completion under client_lock (ObjectCacher uses client_lock).
+ * Decrypts when FSCrypt is enabled, kicks readahead, drops FILE_RD, then user cb.
+ */
+class C_ZC_Read_OC : public Context {
+public:
+  Client* clnt;
+  Fh* fh;
+  InodeRef in;
+  uint64_t off; ///< logical offset
+  uint64_t len; ///< logical length
+  bufferlist* bl;
+  IoCallback cb;
+  uint64_t read_start;
+  uint64_t read_len;
+  utime_t start_time;
+#if defined(__linux__)
+  FSCryptFDataDencRef fscrypt_denc;
+#endif
+
+  C_ZC_Read_OC(Client* clnt, Fh* fh, InodeRef in, uint64_t off, uint64_t len,
+               bufferlist* bl, IoCallback cb, uint64_t read_start,
+               uint64_t read_len
+#if defined(__linux__)
+               ,
+               FSCryptFDataDencRef fscrypt_denc
+#endif
+               ) :
+    clnt(clnt), fh(fh), in(std::move(in)), off(off), len(len), bl(bl),
+    cb(std::move(cb)), read_start(read_start), read_len(read_len),
+    start_time(mono_clock_now())
+#if defined(__linux__)
+    ,
+    fscrypt_denc(std::move(fscrypt_denc))
+#endif
+  {
+    fh->get();
+  }
+
+  ~C_ZC_Read_OC() override
+  {
+    delete bl;
+    ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
+    clnt->_put_fh(fh);
+  }
+
+  void finish(int r) override
+  {
+    ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
+
+#if defined(__linux__)
+    if (fscrypt_denc && r > 0) {
+      std::vector<FSCryptFDataDenc::Segment> holes;
+      auto dec_start = mono_clock_now();
+      int dr = fscrypt_denc->decrypt_bl(off, len, read_start, holes, bl);
+      clnt->logger->tinc(l_c_fscrypt_dec_lat, mono_clock_now() - dec_start);
+      if (dr < 0) {
+        r = dr;
+      } else {
+        r = bl->length();
+        clnt->logger->tinc(l_c_fscrypt_rd_lat, mono_clock_now() - start_time);
+      }
+    }
+#endif
+
+    if (r != 0) {
+      clnt->do_readahead(fh, in.get(), off, len);
+    }
+
+    clnt->put_cap_ref(in.get(), CEPH_CAP_FILE_RD);
+    clnt->logger->inc(l_c_aio_completions);
+    clnt->dec_aio_in_flight();
+
+    IoCallback user_cb = std::move(cb);
+    bufferlist out;
+    if (r >= 0) {
+      out = std::move(*bl);
+    }
+    // Match Filer ZC read: user cb without client_lock.
+    clnt->client_lock.unlock();
+    user_cb(IoResult{r, std::move(out)});
+    clnt->client_lock.lock();
+  }
+};
+
 /** Optional post-write fsync; runs under client_lock. */
 class C_ZC_Fsync : public Context {
 public:
@@ -659,11 +745,6 @@ int ZeroCopyClient::async_read(Fh* fh, uint64_t off, uint64_t len, IoCallback cb
   if (!client || !cb) {
     return -EINVAL;
   }
-  // Filer-only by design: refuse when client_oc is on so ZC cannot race
-  // classic ll I/O on the same mount.
-  if (client->cct->_conf->client_oc) {
-    return -EOPNOTSUPP;
-  }
 
   Client::RWRef_t mref_reader(client->mount_state, Client::CLIENT_MOUNTING);
   if (!mref_reader.is_state_satisfied()) {
@@ -710,10 +791,11 @@ int ZeroCopyClient::async_read(Fh* fh, uint64_t off, uint64_t len, IoCallback cb
 #endif
 
   int have = 0;
-  // Want Fc like the O_DIRECT path of _read(): we still always use Filer and
-  // @p have is unused after this call, but wanting Fc makes the I/O wait while
-  // the MDS revokes that cap instead of proceeding under a revoke in flight.
-  r = client->get_caps(fh, CEPH_CAP_FILE_RD, CEPH_CAP_FILE_CACHE, &have, -1);
+  int want = CEPH_CAP_FILE_CACHE;
+  if (fh->mode & CEPH_FILE_MODE_LAZY) {
+    want |= CEPH_CAP_FILE_LAZYIO;
+  }
+  r = client->get_caps(fh, CEPH_CAP_FILE_RD, want, &have, -1);
   if (r < 0) {
     lock.unlock();
     queue_user_cb(client, std::move(cb), r, {});
@@ -741,18 +823,58 @@ int ZeroCopyClient::async_read(Fh* fh, uint64_t off, uint64_t len, IoCallback cb
     }
   }
 
+  client->logger->inc(l_c_aio_ops);
+  client->inc_aio_in_flight();
+
+  const bool use_oc = client->cct->_conf->client_oc &&
+                      (have & (CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_LAZYIO));
+
+  if (use_oc) {
+    uint64_t read_start = off;
+    uint64_t read_len = len;
+#if defined(__linux__)
+    FSCryptFDataDencRef fscrypt_denc;
+    client->fscrypt->prepare_data_read(in->fscrypt_ctx,
+                                       &in->fscrypt_key_validator, off, len,
+                                       in->size, &read_start, &read_len,
+                                       &fscrypt_denc);
+#endif
+    auto* bl = new bufferlist();
+    auto* oc_ctx = new C_ZC_Read_OC(client, fh, InodeRef(in), off, len, bl,
+                                    std::move(cb), read_start, read_len
+#if defined(__linux__)
+                                    ,
+                                    fscrypt_denc
+#endif
+    );
+
+    client->get_cap_ref(in, CEPH_CAP_FILE_CACHE);
+    std::vector<ObjectCacher::ObjHole> holes;
+    r = client->objectcacher->file_read_ex(&in->oset, &in->layout, in->snapid,
+                                           read_start, read_len, bl, 0, &holes,
+                                           oc_ctx);
+    if (r > 0) {
+      client->logger->inc(l_c_osdc_hit);
+    } else if (r == 0) {
+      client->logger->inc(l_c_osdc_miss);
+    }
+    // Match _read_async: drop CACHE once submitted; finisher owns FILE_RD.
+    client->put_cap_ref(in, CEPH_CAP_FILE_CACHE);
+    if (r != 0) {
+      oc_ctx->complete(r);
+    }
+    lock.unlock();
+    return 0;
+  }
+
   auto* bl = new bufferlist();
   auto* read_ctx = new C_ZC_Read(client, fh, InodeRef(in), off, len, bl,
                                  std::move(cb), client->filer.get(), in->layout,
                                  in->snapid, in->truncate_size,
                                  in->truncate_seq);
 
-  // Match _read / C_Read_Finisher: count from Filer submit through final
-  // completion (short-read retries stay a single in-flight op).
-  client->logger->inc(l_c_aio_ops);
-  client->inc_aio_in_flight();
-
   // prepare_data_read needs client_lock for inode fields; Filer submit does not.
+  // aio_ops / aio_in_flight already counted above for both OC and Filer paths.
   read_ctx->prepare();
   lock.unlock();
   read_ctx->submit();
@@ -760,23 +882,23 @@ int ZeroCopyClient::async_read(Fh* fh, uint64_t off, uint64_t len, IoCallback cb
 }
 
 int ZeroCopyClient::async_write(Fh* fh, uint64_t off, bufferlist data,
-                                IoCallback cb, bool fsync, bool syncdataonly)
+                                BufferOwnership ownership, IoCallback cb,
+                                bool fsync, bool syncdataonly)
 {
-  return async_write_submit(client, fh, off, std::move(data), std::move(cb),
-                            fsync, syncdataonly, false /* gate not held */);
+  return async_write_submit(client, fh, off, std::move(data), ownership,
+                            std::move(cb), fsync, syncdataonly,
+                            false /* gate not held */);
 }
 
 int ZeroCopyClient::async_write_submit(Client* client, Fh* fh, uint64_t off,
-                                       bufferlist data, IoCallback cb,
-                                       bool fsync, bool syncdataonly,
+                                       bufferlist data,
+                                       BufferOwnership ownership,
+                                       IoCallback cb, bool fsync,
+                                       bool syncdataonly,
                                        bool fscrypt_gate_held)
 {
   if (!client || !cb) {
     return -EINVAL;
-  }
-  // Filer-only by design: same client_oc refusal as async_read.
-  if (client->cct->_conf->client_oc) {
-    return -EOPNOTSUPP;
   }
 
   uint64_t size = data.length();
@@ -842,12 +964,13 @@ int ZeroCopyClient::async_write_submit(Client* client, Fh* fh, uint64_t off,
     } else if (gate.inflight) {
       fh->get();
       gate.waiting.emplace_back([client, fh, off, data = std::move(data),
-                                 cb = std::move(cb), fsync,
+                                 ownership, cb = std::move(cb), fsync,
                                  syncdataonly]() mutable {
         // Runs on zerocopy_finisher; submit takes client_lock. Gate remains
         // held (fscrypt_gate_held). Drop the queue's Fh ref after submit.
         (void)ZeroCopyClient::async_write_submit(client, fh, off,
-                                                 std::move(data), std::move(cb),
+                                                 std::move(data), ownership,
+                                                 std::move(cb),
                                                  fsync, syncdataonly,
                                                  true /* fscrypt_gate_held */);
         std::lock_guard l(client->client_lock);
@@ -938,12 +1061,16 @@ int ZeroCopyClient::async_write_submit(Client* client, Fh* fh, uint64_t off,
   utime_t start = mono_clock_now();
 
   int have = 0;
-  // Want Fb like the O_DIRECT path of _write(): @p have is unused (Filer-only),
-  // but wanting Fb makes each write wait out an Fb revoke. Without that want,
-  // do_write() still takes an Fb reference per write, so a steady write load
-  // could keep Fb pinned and stop an Fb revoke from completing.
-  int r = client->get_caps(fh, CEPH_CAP_FILE_WR | CEPH_CAP_AUTH_SHARED,
-                           CEPH_CAP_FILE_BUFFER, &have, endoff);
+  // Want Fb (and LazyIO when the fh is lazy) like _write(). have selects
+  // ObjectCacher vs Filer. Wanting Fb also makes the write wait out an Fb
+  // revoke; do_write() takes an Fb ref, so a steady load could otherwise
+  // pin Fb and stall the revoke.
+  int want = CEPH_CAP_FILE_BUFFER;
+  if (fh->mode & CEPH_FILE_MODE_LAZY) {
+    want |= CEPH_CAP_FILE_LAZYIO;
+  }
+  int r = client->get_caps(fh, CEPH_CAP_FILE_WR | CEPH_CAP_AUTH_SHARED, want,
+                           &have, endoff);
   if (r < 0) {
     fail_before_submit(r);
     return 0;
@@ -963,11 +1090,34 @@ int ZeroCopyClient::async_write_submit(Client* client, Fh* fh, uint64_t off,
     return 0;
   }
 
-  // Filer → Objecter write path. WriteEncMgr performs optional FSCrypt
-  // RMW+encrypt (copy into ciphertext bl) then filer->write_trunc. BUFFER is
-  // taken in arm_buffer_cap() (plain) or do_write() (FSCrypt).
-  auto enc_mgr = ceph::make_ref<Client::WriteEncMgr_NotBuffered>(
-      client, fh, offset, size, data, true /* async */);
+  // WriteEncMgr: optional FSCrypt RMW+encrypt, then ObjectCacher or Filer.
+  // BUFFER is taken in arm_buffer_cap() (unencrypted Filer) or do_write()
+  // (ObjectCacher / FSCrypt RMW).
+  const bool want_oc = client->cct->_conf->client_oc &&
+                       (have & (CEPH_CAP_FILE_BUFFER | CEPH_CAP_FILE_LAZYIO));
+  bool will_encrypt = false;
+#if defined(__linux__)
+  {
+    auto denc = client->fscrypt->get_fdata_denc(in->fscrypt_ctx,
+                                                &in->fscrypt_key_validator);
+    will_encrypt = static_cast<bool>(denc);
+  }
+#endif
+  // Borrowed never dirties OC. Unencrypted OC requires Allocated.
+  // Encrypted ciphertext is always Ceph-owned after encrypt_bl.
+  const bool use_buffered = want_oc && ownership != BufferOwnership::Borrowed &&
+                            (will_encrypt ||
+                             ownership == BufferOwnership::Allocated);
+
+  ceph::ref_t<Client::WriteEncMgr> enc_mgr;
+  if (use_buffered) {
+    enc_mgr = ceph::make_ref<Client::WriteEncMgr_Buffered>(client, fh, offset,
+                                                           size, data,
+                                                           true /* async */);
+  } else {
+    enc_mgr = ceph::make_ref<Client::WriteEncMgr_NotBuffered>(
+        client, fh, offset, size, data, true /* async */);
+  }
   r = enc_mgr->init();
   if (r < 0) {
     client->put_cap_ref(in, CEPH_CAP_FILE_WR);
@@ -980,45 +1130,48 @@ int ZeroCopyClient::async_write_submit(Client* client, Fh* fh, uint64_t off,
                                    std::move(cb), enc_mgr, hold_fscrypt_gate);
   hold_fscrypt_gate = false; // C_ZC_Write / C_ZC_Fsync owns release
 
-  Context* filer_onfinish =
-      new C_OnFinisher(new Client::C_Lock_Client_Finisher(client, write_ctx),
-                       &client->objecter_finisher);
+  // ObjectCacher completions run under client_lock; Filer/Objecter do not.
+  Context* onfinish = write_ctx;
+  if (!use_buffered) {
+    onfinish = new C_OnFinisher(new Client::C_Lock_Client_Finisher(client,
+                                                                   write_ctx),
+                                &client->objecter_finisher);
+  }
 
   // Match _write / C_Write_Finisher (held through optional fsync).
   client->logger->inc(l_c_aio_ops);
   client->inc_aio_in_flight();
 
-  // Unencrypted: take BUFFER, copy layout/snap/truncate under client_lock,
-  // unlock, then Filer/Objecter submit (match read path). Holding
-  // the lock across write_trunc serializes Objecter and risks lock-order issues
-  // with objecter rwlock. Only FSCrypt RMW needs client_lock.
-  if (!enc_mgr->encrypted()) {
-    enc_mgr->arm_buffer_cap();
-    const file_layout_t layout = in->layout;
-    const SnapContext snapc = in->snaprealm->get_snap_context();
-    const uint64_t truncate_size = in->truncate_size;
-    const uint32_t truncate_seq = in->truncate_seq;
-    const inodeno_t ino = in->ino;
-    int64_t woff = 0;
-    uint64_t wsize = 0;
-    bufferlist* pbl = nullptr;
-    enc_mgr->get_write_params(&woff, &wsize, &pbl);
+  // ObjectCacher file_write must run under client_lock. Unencrypted Filer
+  // must not: write_trunc takes the objecter lock, and holding client_lock
+  // across it serializes Objecter. Encrypted Filer stays under the lock
+  // because RMW/encrypt needs it; do_write() submits write_trunc.
+  // On early async RMW failure, try_finish does not run iofinish — complete
+  // onfinish so C_ZC_Write drops caps / aio / the user cb / the gate.
+  if (use_buffered || enc_mgr->encrypted()) {
+    r = enc_mgr->read_modify_write(onfinish);
+    if (r < 0) {
+      enc_mgr->cancel_unarmed_iofinish();
+      onfinish->complete(r);
+    }
     lock.unlock();
-    client->filer->write_trunc(ino, &layout, snapc, woff, wsize, *pbl,
-                               ceph::real_clock::now(), 0, truncate_size,
-                               truncate_seq, filer_onfinish);
     return 0;
   }
 
-  // Encrypted: RMW + encrypt under client_lock (and per-inode ZC gate).
-  // On early sync RMW failure, try_finish does not run iofinish — complete
-  // the finisher ourselves so C_ZC_Write unwinds caps / aio / user cb / gate.
-  r = enc_mgr->read_modify_write(filer_onfinish);
-  if (r < 0) {
-    enc_mgr->cancel_unarmed_iofinish();
-    filer_onfinish->complete(r);
-  }
+  enc_mgr->arm_buffer_cap();
+  const file_layout_t layout = in->layout;
+  const SnapContext snapc = in->snaprealm->get_snap_context();
+  const uint64_t truncate_size = in->truncate_size;
+  const uint32_t truncate_seq = in->truncate_seq;
+  const inodeno_t ino = in->ino;
+  int64_t woff = 0;
+  uint64_t wsize = 0;
+  bufferlist* pbl = nullptr;
+  enc_mgr->get_write_params(&woff, &wsize, &pbl);
   lock.unlock();
+  client->filer->write_trunc(ino, &layout, snapc, woff, wsize, *pbl,
+                             ceph::real_clock::now(), 0, truncate_size,
+                             truncate_seq, onfinish);
   return 0;
 }
 
@@ -1040,11 +1193,12 @@ int64_t ZeroCopyClient::read(Fh* fh, uint64_t off, uint64_t len, bufferlist* out
   return cond.wait();
 }
 
-int64_t ZeroCopyClient::write(Fh* fh, uint64_t off, bufferlist data, bool fsync)
+int64_t ZeroCopyClient::write(Fh* fh, uint64_t off, bufferlist data, bool fsync,
+                              BufferOwnership ownership)
 {
   C_SaferCond cond;
   int r = async_write(
-      fh, off, std::move(data),
+      fh, off, std::move(data), ownership,
       [&cond](IoResult&& res) { cond.complete(res.result); }, fsync, false);
   if (r < 0) {
     return r;
