@@ -55,7 +55,7 @@ protected:
   std::string saved_client_oc;
   bool have_saved_client_oc = false;
 
-  // ZC is Filer-only and refuses client_oc; remount with OC off for success paths.
+  // Remount with an explicit client_oc; false exercises the Filer path.
   void remount_with_client_oc(bool client_oc)
   {
     if (!have_saved_client_oc) {
@@ -124,10 +124,9 @@ TEST_F(ZeroCopyClientTest, ZeroCopyAsyncRoundTrip)
   std::string expected(bl.c_str(), len);
 
   C_SaferCond wcond("zc-async-write");
-  ASSERT_EQ(0,
-            zc.async_write(fh, 0, std::move(bl), [&wcond](ceph::IoResult&& r) {
-              wcond.complete(r.result);
-            }));
+  ASSERT_EQ(0, zc.async_write(
+                   fh, 0, std::move(bl), ceph::BufferOwnership::Allocated,
+                   [&wcond](ceph::IoResult&& r) { wcond.complete(r.result); }));
   ASSERT_EQ(static_cast<int64_t>(len), wcond.wait());
 
   C_SaferCond rcond("zc-async-read");
@@ -172,7 +171,7 @@ TEST_F(ZeroCopyClientTest, ZeroCopyWriteFsync)
 
   C_SaferCond cond("zc-fsync-write");
   ASSERT_EQ(0, zc.async_write(
-                   fh, 0, std::move(bl),
+                   fh, 0, std::move(bl), ceph::BufferOwnership::Allocated,
                    [&cond](ceph::IoResult&& r) { cond.complete(r.result); },
                    true /* fsync */));
   ASSERT_EQ(static_cast<int64_t>(len), cond.wait());
@@ -247,7 +246,7 @@ TEST_F(ZeroCopyClientTest, ZeroCopyOffsetRoundTrip)
 
 TEST_F(ZeroCopyClientTest, ZeroCopyWriteSubmitDropsClientLock)
 {
-  // unencrypted ZC write must not hold client_lock across
+  // unencrypted Filer ZC write must not hold client_lock across
   // filer->write_trunc / Objecter submit. Reads already unlock;
   // objecter_debug_inject_relock_delay runs a hook while Objecter
   // has dropped its rwlock mid-submit.
@@ -306,6 +305,7 @@ TEST_F(ZeroCopyClientTest, ZeroCopyWriteSubmitDropsClientLock)
   C_SaferCond cond;
   sampling.store(true);
   ASSERT_EQ(0, zc.async_write(fh, len, std::move(bl),
+                              ceph::BufferOwnership::Allocated,
                               [&cond](ceph::IoResult&& res) {
                                 cond.complete(res.result);
                               }));
@@ -320,33 +320,6 @@ TEST_F(ZeroCopyClientTest, ZeroCopyWriteSubmitDropsClientLock)
   EXPECT_EQ(0, held.load())
       << "client_lock held across Objecter write submit (unencrypted ZC)";
   EXPECT_EQ(static_cast<int64_t>(len), cond.wait());
-
-  ASSERT_EQ(0, client->ll_release(fh));
-  ASSERT_EQ(0, client->ll_unlink(client->get_root(), filename, myperm));
-}
-
-TEST_F(ZeroCopyClientTest, ZeroCopyRejectsObjectCacher)
-{
-  // Filer-only design: client_oc=true must fail closed (-EOPNOTSUPP) so ZC
-  // cannot race classic ll I/O on the same mount.
-  remount_with_client_oc(true);
-
-  char filename[256];
-  sprintf(filename, "test_zc_oc_reject_%u", getpid());
-  Fh* fh = create_zc_file(client, myperm, filename);
-  ASSERT_NE(nullptr, fh);
-
-  ceph::ZeroCopyClient zc(client);
-  auto bl = ceph::ZeroCopyClient::alloc_buffers(64);
-  std::memset(bl.c_str(), 0xcd, 64);
-
-  EXPECT_EQ(-EOPNOTSUPP,
-            zc.async_write(fh, 0, std::move(bl), [](ceph::IoResult&&) {}));
-  EXPECT_EQ(-EOPNOTSUPP, zc.async_read(fh, 0, 64, [](ceph::IoResult&&) {}));
-  EXPECT_EQ(-EOPNOTSUPP,
-            zc.write(fh, 0, ceph::ZeroCopyClient::alloc_buffers(32), false));
-  ceph::bufferlist out;
-  EXPECT_EQ(-EOPNOTSUPP, zc.read(fh, 0, 32, &out));
 
   ASSERT_EQ(0, client->ll_release(fh));
   ASSERT_EQ(0, client->ll_unlink(client->get_root(), filename, myperm));
