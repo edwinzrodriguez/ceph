@@ -1244,14 +1244,14 @@ void zc_io_cb(int64_t result, ceph_bufferlist* data, void* priv)
 }
 
 // Mount into the process-wide encrypted root from init_fscrypt() via
-// do_fscrypt_mount (key install included). client_oc=false is required because
-// ZC still refuses ObjectCacher.
+// do_fscrypt_mount (key install included). client_oc=true so ZC dirties
+// ObjectCacher and classic ll_read agrees.
 void zc_fscrypt_mount(struct ceph_mount_info** cmount)
 {
   ASSERT_EQ(0, ceph_create(cmount, NULL));
   ASSERT_EQ(0, ceph_conf_read_file(*cmount, NULL));
   ASSERT_EQ(0, ceph_conf_parse_env(*cmount, NULL));
-  ASSERT_EQ(0, ceph_conf_set(*cmount, "client_oc", "false"));
+  ASSERT_EQ(0, ceph_conf_set(*cmount, "client_oc", "true"));
   ASSERT_EQ(0, do_fscrypt_mount(*cmount, NULL));
 }
 
@@ -1278,7 +1278,8 @@ TEST(FSCrypt, ZeroCopyAsyncAlignedRoundTrip)
 {
   // Plaintext alloc → async_write → async_read on an FSCrypt inode (4 KiB
   // aligned; crypto still copies into ciphertext/plaintext lists).
-  // Mount root is already the encrypted dir from init_fscrypt/do_fscrypt_mount.
+  // client_oc=true via zc_fscrypt_mount: ZC routes ciphertext through
+  // ObjectCacher so classic ll_read sees the same cached data.
   struct ceph_mount_info* cmount = nullptr;
   zc_fscrypt_mount(&cmount);
   UserPerm* perms = ceph_mount_perms(cmount);
@@ -1326,6 +1327,7 @@ TEST(FSCrypt, ZeroCopyAsyncAlignedRoundTrip)
 TEST(FSCrypt, ZeroCopyAsyncUnalignedRoundTrip)
 {
   // Unaligned WRITE forces FSCrypt RMW; READ decrypts a block-aligned span.
+  // With client_oc, RMW/encrypt dirties ObjectCacher; ll_read must agree.
   struct ceph_mount_info* cmount = nullptr;
   zc_fscrypt_mount(&cmount);
   UserPerm* perms = ceph_mount_perms(cmount);
