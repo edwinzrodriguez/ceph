@@ -307,11 +307,10 @@ public:
 };
 
 /**
- * ObjectCacher read completion. Callers hold client_lock (ObjectCacher / C_Lock).
- * Under lock: put_cap_ref(FILE_RD) + aio counters. Off lock: decrypt_bl and
- * user cb (Filer C_ZC_Read discipline). Relock so ~C_ZC_Read_OC can _put_fh.
- * No do_readahead: Filer ZC skips it; file_read under client_lock amplifies
- * hold under Ganesha concurrency.
+ * ObjectCacher read completion. Callers hold client_lock (via oc_ctx /
+ * C_OCDefer / C_OCAsync). Under lock: put_cap_ref(FILE_RD) + aio counters.
+ * Off lock: decrypt_bl and user cb (Filer C_ZC_Read discipline). Relock so
+ * ~C_ZC_Read_OC can _put_fh. No do_readahead: Filer ZC skips it.
  */
 class C_ZC_Read_OC : public Context {
 public:
@@ -720,19 +719,26 @@ int ZeroCopyClient::async_read(Fh* fh, uint64_t off, uint64_t len, IoCallback cb
                                        &fscrypt_denc);
 #endif
     auto* bl = new bufferlist();
-    auto* oc_ctx = new C_ZC_Read_OC(client, fh, InodeRef(in), off, len, bl,
-                                    std::move(cb), read_start, read_len
+    auto* onfinish = new C_ZC_Read_OC(client, fh, InodeRef(in), off, len, bl,
+                                      std::move(cb), read_start, read_len
 #if defined(__linux__)
-                                    ,
-                                    fscrypt_denc
+                                      ,
+                                      fscrypt_denc
 #endif
     );
 
     client->get_cap_ref(in, CEPH_CAP_FILE_CACHE);
     std::vector<ObjectCacher::ObjHole> holes;
-    r = client->objectcacher->file_read_ex(&in->oset, &in->layout, in->snapid,
-                                           read_start, read_len, bl, 0, &holes,
-                                           oc_ctx);
+    // Match Client::_read_async: sharded ObjectCacher via oc_call; wrap the
+    // Client Context so completions never run under oc_lock.
+    Context *ocw = client->oc_ctx(onfinish);
+    r = client->oc_call(in, [&](ObjectCacher *oc) {
+      return oc->file_read_ex(&in->oset, &in->layout, in->snapid,
+                              read_start, read_len, bl, 0, &holes, ocw);
+    });
+    if (r != 0) {
+      client->oc_ctx_drop(ocw); // hit / error left the wrapper untouched
+    }
     if (r > 0) {
       client->logger->inc(l_c_osdc_hit);
     } else if (r == 0) {
@@ -741,14 +747,10 @@ int ZeroCopyClient::async_read(Fh* fh, uint64_t off, uint64_t len, IoCallback cb
     // Match _read_async: drop CACHE once submitted; finisher owns FILE_RD.
     client->put_cap_ref(in, CEPH_CAP_FILE_CACHE);
     if (r != 0) {
-      // Hit / immediate error: do not nest C_ZC_Read_OC under file_read_ex's
-      // client_lock hold (_readx assembly already ran). Miss completions reach
-      // finish via ObjecterWriteback's C_OnFinisher+C_Lock; queue hits the same
-      // way so user-facing finish runs after we drop the lock.
-      lock.unlock();
-      client->objecter_finisher.queue(
-          new Client::C_Lock_Client_Finisher(client, oc_ctx), r);
-      return 0;
+      // Hit / immediate error: complete under client_lock after oc_call
+      // returns (oc_lock already dropped). Miss completions reach finish via
+      // C_OCAsync under client_lock.
+      onfinish->complete(r);
     }
     lock.unlock();
     return 0;
