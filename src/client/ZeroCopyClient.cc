@@ -308,9 +308,9 @@ public:
 
 /**
  * ObjectCacher read completion. Callers hold client_lock (via oc_ctx /
- * C_OCDefer / C_OCAsync). Under lock: put_cap_ref(FILE_RD) + aio counters.
- * Off lock: decrypt_bl and user cb (Filer C_ZC_Read discipline). Relock so
- * ~C_ZC_Read_OC can _put_fh. No do_readahead: Filer ZC skips it.
+ * C_OCDefer / C_OCAsync). Under lock: do_readahead (like C_Read_Async_Finisher),
+ * put_cap_ref(FILE_RD) + aio counters. Off lock: decrypt_bl and user cb
+ * (Filer C_ZC_Read discipline). Relock so ~C_ZC_Read_OC can _put_fh.
  */
 class C_ZC_Read_OC : public Context {
 public:
@@ -357,6 +357,11 @@ public:
   void finish(int r) override
   {
     ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
+
+    // Match C_Read_Async_Finisher: kick readahead while FILE_RD is still held.
+    if (r != 0) {
+      clnt->do_readahead(fh, in.get(), off, len);
+    }
 
     clnt->put_cap_ref(in.get(), CEPH_CAP_FILE_RD);
     clnt->logger->inc(l_c_aio_completions);
