@@ -24,6 +24,7 @@
 namespace ceph {
 class ZeroCopyClient;
 class C_ZC_Read;
+class C_ZC_Read_OC;
 class C_ZC_Write;
 class C_ZC_Fsync;
 class C_ZC_FsyncSlotWaiter;
@@ -407,8 +408,9 @@ public:
   friend class Dentry; // for client_lock assert check
   friend class ClientCaps;
   friend class SyntheticClient;
-  friend class ceph::ZeroCopyClient; // Filer-only zero-copy data plane
+  friend class ceph::ZeroCopyClient; // zero-copy data plane (Filer / ObjectCacher)
   friend class ceph::C_ZC_Read;
+  friend class ceph::C_ZC_Read_OC;
   friend class ceph::C_ZC_Write;
   friend class ceph::C_ZC_Fsync;
   friend class ceph::C_ZC_FsyncSlotWaiter;
@@ -1703,9 +1705,9 @@ private:
   // asynchronous. it just uses condition variables to wait. Now instead, we use
   // this Context class to synchronize the steps.
   //
-  // The steps will be accomplished by complete/finish being called to complete
-  // each step, with complete only releasing this object once all is finally
-  // complete.
+  // The steps will be accomplished by complete/finish_step being called to
+  // complete each step, with complete only deleting this once finish_step
+  // returns true (short-read retries keep the object alive).
   public:
     client_t const whoami;
     C_Read_Sync_NonBlocking(Client *clnt, Context *onfinish, Fh *f, Inode *in,
@@ -1718,7 +1720,6 @@ private:
       wanted = len;
       read = 0;
       pos = off;
-      fini = false;
     }
 
     void start();
@@ -1743,18 +1744,20 @@ private:
     utime_t start_time;
     int read;
     uint64_t pos;
-    bool fini;
-
-    struct C_Step : public Context {
-      C_Read_Sync_NonBlocking *self;
-      explicit C_Step(C_Read_Sync_NonBlocking *s) : self(s) {}
-      void finish(int r) override;
-    };
 
     void retry();
-    void finish_locked(int r);
+    // Returns true when complete() should delete this; false after a short-read
+    // re-submit (do not touch members after that return).
+    bool finish_step(int r);
     void finish(int r) override {
+      // Ownership is handled in complete() via finish_step().
       ceph_abort_msg("C_Read_Sync_NonBlocking::finish called directly");
+    }
+
+    void complete(int r) override
+    {
+      if (finish_step(r))
+        delete this;
     }
   };
 

@@ -5101,7 +5101,6 @@ void Client::unlink_locked(Dentry *dn, bool keepdir, bool keepdentry)
     } else {
       dn->detach();
       ceph_assert(dn->dir == nullptr);   // detach() must clear it
-      assert_lru_num_pinned_sane("unlink before lru_remove", dn);
       if (dn->lru_is_cached())
 	lru.lru_remove(dn);
       dn->put();
@@ -12855,6 +12854,7 @@ void Client::C_Read_Finisher::finish_io(int r)
 }
 void Client::C_Read_Sync_NonBlocking::start()
 {
+  std::unique_lock in_lock(*in);
 #if defined(__linux__)
   clnt->fscrypt->prepare_data_read(in->fscrypt_ctx,
                             &in->fscrypt_key_validator,
@@ -12869,18 +12869,13 @@ void Client::C_Read_Sync_NonBlocking::start()
   left = len;
 
 #endif
+  // Drop inode_lock before Filer submit (same as finish_step short-read retry).
+  in_lock.unlock();
   retry();
 }
-void Client::C_Read_Sync_NonBlocking::C_Step::finish(int r)
-{
-  self->finish_locked(r);
-  if (self->fini)
-    delete self;
-}
-
 void Client::C_Read_Sync_NonBlocking::retry()
 {
-  // finish() may have to ask the MDS for the file size (a short read
+  // finish_step() may have to ask the MDS for the file size (a short read
   // without the Fs cap) and wait for the reply. It must not wait in the
   // Objecter's dispatch, on a messenger worker thread: that thread may be
   // the one that has to read the reply. Nor on objecter_finisher, which
@@ -12892,17 +12887,17 @@ void Client::C_Read_Sync_NonBlocking::retry()
   // must not keep the reads queued behind it from giving back the
   // references the MDS is waiting for (it may have to revoke Fr from this
   // client before it can answer). Nothing in the dispatch blocks:
-  // client_lock is not held across a wait for the MDS.
+  // inode_lock is not held across a wait for the MDS.
   filer->read_trunc(in->ino, &in->layout, in->snapid, pos, left, &tbl, 0,
                     in->truncate_size, in->truncate_seq,
                     new LambdaContext([this](int r) {
                       if (have_caps) {
-                        std::scoped_lock l(clnt->client_lock);
+                        // put_cap_ref takes inode_lock itself.
                         clnt->put_cap_ref(in, CEPH_CAP_FILE_RD);
                       }
                       // Only a short read (or ENOENT) can get to the getattr
-                      // in finish(): anything else completes here, and does
-                      // not wait behind a completion that waits for the MDS.
+                      // in finish_step(): anything else completes here, and
+                      // does not wait behind a completion that waits for the MDS.
                       if ((r >= 0 && tbl.length() >= (unsigned)wanted) ||
                           (r < 0 && r != -ENOENT)) {
                         complete(r);
@@ -12917,7 +12912,7 @@ void Client::C_Read_Sync_NonBlocking::retry()
  * The following method implements most of what _read_sync does, but in a
  * way that works with the non-blocking read path.
  */
-void Client::C_Read_Sync_NonBlocking::finish_locked(int r)
+bool Client::C_Read_Sync_NonBlocking::finish_step(int r)
 {
   std::unique_lock in_lock(*in);
 
@@ -12979,9 +12974,13 @@ void Client::C_Read_Sync_NonBlocking::finish_locked(int r)
         in->caps_issued_mask(CEPH_CAP_FILE_RD)) {
       in->get_cap_ref(CEPH_CAP_FILE_RD);  // put by retry() on the OSD reply
       wanted = left;
-      retry();
+      // Drop inode_lock before Filer submit. Holding it across retry() can
+      // deadlock if Objecter completes this Context inline and finish_step
+      // tries to re-take inode_lock.
       in_lock.unlock();
-      return;
+      retry();
+      // Do not touch members after retry/submit — completion may delete this.
+      return false;
     }
 
     // eof, or Fr was revoked meanwhile: a short read.
@@ -13021,13 +13020,13 @@ success:
   }
 error:
 
-  // onfinish puts the Fr reference it was created with, before client_lock
-  // is released: give it one to put.  retry() already dropped Fr when the
-  // OSD replied; re-get here so C_Read_Finisher's put balances.
+  // onfinish puts the Fr reference it was created with: give it one to put.
+  // retry() already dropped Fr when the OSD replied; re-get here so
+  // C_Read_Finisher's put balances.
   if (have_caps)
     in->get_cap_ref(CEPH_CAP_FILE_RD);
   onfinish->complete(r);
-  fini = true;
+  return true;
 }
 
 int64_t Client::_read(Fh *f, int64_t offset, uint64_t size, bufferlist *bl,
@@ -13192,7 +13191,7 @@ retry:
     // This sounds odd, but we want to accomplish what is done in the else
     // branch below but in a non-blocking fashion. The code in _read_sync
     // is duplicated and modified and exists in
-    // C_Read_Sync_NonBlocking::finish().
+    // C_Read_Sync_NonBlocking::finish_step().
 
     C_Read_Sync_NonBlocking *crsa =
       new C_Read_Sync_NonBlocking(this, iofinish.release(), f, in, f->pos,
