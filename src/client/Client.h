@@ -1632,19 +1632,13 @@ private:
 
 public:
   client_t const whoami;
+  // Out-of-line: Inode is incomplete in this header; ctor snapshots layout /
+  // snap / truncate under client_lock for unlocked retry().
   C_Read_Sync_NonBlocking(Client* clnt, Context* onfinish, Fh* f, Inode* in,
                           uint64_t fpos, uint64_t off, uint64_t len,
-                          bufferlist* bl, Filer* filer, int have_caps) :
-    clnt(clnt), onfinish(onfinish), f(f), in(in), off(off), len(len), bl(bl),
-    filer(filer), have_caps(have_caps), start_time(mono_clock_now())
-  {
-    left = len;
-    wanted = len;
-    read = 0;
-    pos = off;
-  }
+                          bufferlist* bl, Filer* filer, int have_caps);
 
-    void start();
+  void start();
 #if defined(__linux__)
     FSCryptFDataDencRef fscrypt_denc;
 #endif
@@ -1666,6 +1660,10 @@ public:
     utime_t start_time;
     int read;
     uint64_t pos;
+    file_layout_t layout;
+    snapid_t snapid;
+    uint64_t truncate_size;
+    uint32_t truncate_seq;
     void retry();
     // Returns true when complete() should delete this; false after a short-read
     // re-submit (do not touch members after that return).
