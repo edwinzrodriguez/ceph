@@ -390,26 +390,20 @@ vinodeno_t Client::map_faked_ino(ino_t ino)
 
 // cons/des
 
-Client::Client(Messenger *m, MonClient *mc, Objecter *objecter_)
-  : Dispatcher(m->cct->get()),
-    timer(m->cct, timer_lock, false),
-    messenger(m),
-    monclient(mc),
-    objecter(objecter_),
-    whoami(mc->get_global_id()),
-    mount_state(CLIENT_UNMOUNTED, "Client::mountstate_lock"),
-    initialize_state(CLIENT_NEW, "Client::initstate_lock"),
-    cct_deleter{m->cct, [](CephContext *p) {p->put();}},
-    async_ino_invalidator(m->cct),
-    async_dentry_invalidator(m->cct),
-    interrupt_finisher(m->cct),
-    remount_finisher(m->cct),
-    async_ino_releasor(m->cct),
-    objecter_finisher(m->cct),
-    nonblocking_read_finisher(m->cct, "Client::nonblocking_read", "fn_client_nbrd"),
-    m_command_hook(this),
-    fscid(0),
-    subvolume_tracker{std::make_unique<SubvolumeMetricTracker>(cct, whoami)}
+Client::Client(Messenger* m, MonClient* mc, Objecter* objecter_) :
+  Dispatcher(m->cct->get()), timer(m->cct, timer_lock, false), messenger(m),
+  monclient(mc), objecter(objecter_), whoami(mc->get_global_id()),
+  mount_state(CLIENT_UNMOUNTED, "Client::mountstate_lock"),
+  initialize_state(CLIENT_NEW, "Client::initstate_lock"),
+  cct_deleter{m->cct, [](CephContext* p) { p->put(); }},
+  async_ino_invalidator(m->cct), async_dentry_invalidator(m->cct),
+  interrupt_finisher(m->cct), remount_finisher(m->cct),
+  async_ino_releasor(m->cct), objecter_finisher(m->cct),
+  nonblocking_read_finisher(m->cct, "Client::nonblocking_read",
+                            "fn_client_nbrd"),
+  zerocopy_finisher(m->cct, "Client::zerocopy", "fn_client_zc"),
+  m_command_hook(this), fscid(0),
+  subvolume_tracker{std::make_unique<SubvolumeMetricTracker>(cct, whoami)}
 {
   /* We only use the locale for normalization/case folding. That is unaffected
    * by the locale but required by the API.
@@ -660,6 +654,7 @@ void Client::_pre_init()
 
   objecter_finisher.start();
   nonblocking_read_finisher.start();
+  zerocopy_finisher.start();
   filer.reset(new Filer(objecter, &objecter_finisher));
 #if defined(__linux__)
   fscrypt.reset(new FSCrypt(cct));
@@ -917,6 +912,9 @@ void Client::shutdown()
 
   nonblocking_read_finisher.wait_for_empty();
   nonblocking_read_finisher.stop();
+
+  zerocopy_finisher.wait_for_empty();
+  zerocopy_finisher.stop();
 
   if (logger) {
     cct->get_perfcounters_collection()->remove(logger.get());
@@ -11943,6 +11941,12 @@ void Client::C_Read_Sync_NonBlocking::retry()
  */
 void Client::C_Read_Sync_NonBlocking::finish(int r)
 {
+  // Context pure virtual; ownership is handled in complete() via finish_step().
+  ceph_abort_msg("C_Read_Sync_NonBlocking::finish should not be called");
+}
+
+bool Client::C_Read_Sync_NonBlocking::finish_step(int r)
+{
   clnt->client_lock.lock();
 
   auto effective_size = in->effective_size();
@@ -12005,7 +12009,8 @@ void Client::C_Read_Sync_NonBlocking::finish(int r)
       wanted = left;
       retry();
       clnt->client_lock.unlock();
-      return;
+      // Do not touch members after retry/submit — completion may delete this.
+      return false;
     }
 
     // eof, or Fr was revoked meanwhile: a short read.
@@ -12050,9 +12055,9 @@ error:
   if (have_caps)
     in->get_cap_ref(CEPH_CAP_FILE_RD);
   onfinish->complete(r);
-  fini = true;
 
   clnt->client_lock.unlock();
+  return true;
 }
 
 int64_t Client::_read(Fh *f, int64_t offset, uint64_t size, bufferlist *bl,
@@ -12979,6 +12984,24 @@ Client::WriteEncMgr::~WriteEncMgr()
 {
 }
 
+void Client::WriteEncMgr::cancel_unarmed_iofinish()
+{
+  if (is_ready_to_finish || !iofinish) {
+    return;
+  }
+  delete iofinish;
+  iofinish = nullptr;
+  put(); // balance get() in read_modify_write
+}
+
+void Client::WriteEncMgr::arm_buffer_cap()
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
+  ceph_assert(!write_submitted);
+  clnt->get_cap_ref(in, CEPH_CAP_FILE_BUFFER);
+  write_submitted = true;
+}
+
 int Client::WriteEncMgr::init()
 {
 #if defined(__linux__)
@@ -13020,6 +13043,18 @@ int Client::WriteEncMgr::read(uint64_t off, uint64_t len, bufferlist *bl,
   return r;
 }
 
+std::shared_ptr<ceph::mutex> Client::get_fscrypt_write_mutex(inodeno_t ino)
+{
+  std::lock_guard l(fscrypt_write_mutexes_lock);
+  auto& p = fscrypt_write_mutexes[ino];
+  if (!p) {
+    // ceph::mutex is non-movable under CEPH_DEBUG_MUTEX; construct in place
+    // via C++17 prvalue elision (make_shared would try to move).
+    p.reset(new ceph::mutex(ceph::make_mutex("Client::fscrypt_write_mutex")));
+  }
+  return p;
+}
+
 int Client::WriteEncMgr::read_modify_write(Context *_iofinish)
 {
   get();
@@ -13039,6 +13074,18 @@ int Client::WriteEncMgr::read_modify_write(Context *_iofinish)
 
 #if defined(__linux__)
   ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
+
+  // Serialize encrypted RMW for sync writers (classic ll_write). Drop
+  // client_lock before waiting on the per-inode mutex so an in-flight writer's
+  // Objecter completion can take client_lock (see check_pool_perm / C_Lock_*).
+  // Async paths must not hold ceph::mutex across finisher destroy (wrong-thread
+  // unlock under CEPH_DEBUG_MUTEX); ZeroCopyClient uses zc_fscrypt_write_gates.
+  if (!async) {
+    auto mtx = clnt->get_fscrypt_write_mutex(in->ino);
+    clnt->client_lock.unlock();
+    fscrypt_write_serial = std::unique_lock<ceph::mutex>(*mtx);
+    clnt->client_lock.lock();
+  }
 
   int r = 0;
 
@@ -13230,6 +13277,7 @@ int Client::WriteEncMgr_Buffered::do_write()
     clnt->get_cap_ref(in, CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_BUFFER);
 
   clnt->get_cap_ref(in, CEPH_CAP_FILE_BUFFER);
+  write_submitted = true;
 
   // async, caching, non-blocking.
   r = clnt->objectcacher->file_write(&in->oset, &in->layout,
@@ -13246,7 +13294,7 @@ int Client::WriteEncMgr_Buffered::do_write()
 int Client::WriteEncMgr_NotBuffered::do_write()
 {
   ldout(cct, 10) << __func__ << dendl;
-  clnt->get_cap_ref(in, CEPH_CAP_FILE_BUFFER);
+  arm_buffer_cap();
 
   clnt->filer->write_trunc(in->ino, &in->layout, in->snaprealm->get_snap_context(),
                            offset, size, *pbl, ceph::real_clock::now(), 0,

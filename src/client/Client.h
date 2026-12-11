@@ -19,6 +19,13 @@
 
 #include <dirent.h>
 
+namespace ceph {
+class ZeroCopyClient;
+class C_ZC_Read;
+class C_ZC_Write;
+class C_ZC_Fsync;
+} // namespace ceph
+
 #include "common/admin_socket.h"
 #include "common/CommandTable.h"
 #include "common/Finisher.h"
@@ -51,17 +58,19 @@
 #include "FSCrypt.h"
 #endif
 
-#include <fstream>
 #include <atomic>
+#include <fstream>
+#include <functional>
+#include <list>
 #include <locale>
 #include <map>
 #include <memory>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
-#include <shared_mutex>
 
 using std::set;
 using std::map;
@@ -382,6 +391,10 @@ public:
   friend class C_Client_CacheRelease; // Asserts on client_lock
   friend class Dentry; // for client_lock assert check
   friend class SyntheticClient;
+  friend class ceph::ZeroCopyClient; // Filer-only zero-copy data plane
+  friend class ceph::C_ZC_Read;
+  friend class ceph::C_ZC_Write;
+  friend class ceph::C_ZC_Fsync;
   friend void intrusive_ptr_release(Inode *in);
   template <typename T> friend struct RWRefState;
   template <typename T> friend class RWRef;
@@ -1613,23 +1626,23 @@ private:
   // asynchronous. it just uses condition variables to wait. Now instead, we use
   // this Context class to synchronize the steps.
   //
-  // The steps will be accomplished by complete/finish being called to complete
-  // each step, with complete only releasing this object once all is finally
-  // complete.
-  public:
-    client_t const whoami;
-    C_Read_Sync_NonBlocking(Client *clnt, Context *onfinish, Fh *f, Inode *in,
-                            uint64_t fpos, uint64_t off, uint64_t len,
-                            bufferlist *bl, Filer *filer, int have_caps)
-      : clnt(clnt), onfinish(onfinish), f(f), in(in), off(off), len(len), bl(bl),
-        filer(filer), have_caps(have_caps), start_time(mono_clock_now())
-    {
-      left = len;
-      wanted = len;
-      read = 0;
-      pos = off;
-      fini = false;
-    }
+  // The steps will be accomplished by complete/finish_step being called to
+  // complete each step, with complete only deleting this once finish_step
+  // returns true (short-read retries keep the object alive).
+
+public:
+  client_t const whoami;
+  C_Read_Sync_NonBlocking(Client* clnt, Context* onfinish, Fh* f, Inode* in,
+                          uint64_t fpos, uint64_t off, uint64_t len,
+                          bufferlist* bl, Filer* filer, int have_caps) :
+    clnt(clnt), onfinish(onfinish), f(f), in(in), off(off), len(len), bl(bl),
+    filer(filer), have_caps(have_caps), start_time(mono_clock_now())
+  {
+    left = len;
+    wanted = len;
+    read = 0;
+    pos = off;
+  }
 
     void start();
 #if defined(__linux__)
@@ -1653,15 +1666,15 @@ private:
     utime_t start_time;
     int read;
     uint64_t pos;
-    bool fini;
-
     void retry();
+    // Returns true when complete() should delete this; false after a short-read
+    // re-submit (do not touch members after that return).
+    bool finish_step(int r);
     void finish(int r) override;
 
     void complete(int r) override
     {
-      finish(r);
-      if (fini)
+      if (finish_step(r))
         delete this;
     }
   };
@@ -1867,6 +1880,13 @@ private:
 
     bool async;
 
+    /// Held for sync encrypted RMW for the WriteEncMgr lifetime (same thread
+    /// acquires and destroys). Serializes concurrent classic ll_write into one
+    /// FSCrypt block. Async ZC uses zc_fscrypt_write_gates instead — a
+    /// unique_lock cannot be released on the finisher thread under
+    /// CEPH_DEBUG_MUTEX.
+    std::unique_lock<ceph::mutex> fscrypt_write_serial;
+
 #if defined(__linux__)
     FSCryptFDataDencRef denc;
 #endif
@@ -1891,6 +1911,7 @@ private:
 
     bool is_ready_to_finish{false};
     bool is_finished{false};
+    bool write_submitted{false};
 
     std::unique_ptr<iofinish_method_ctx<WriteEncMgr> > finish_read_start_ctx;
     std::unique_ptr<iofinish_method_ctx<WriteEncMgr> > finish_read_end_ctx;
@@ -1937,6 +1958,23 @@ private:
       return 0;
 #endif
     }
+
+    /// True after FILE_BUFFER was taken for a Filer/OC submit.
+    bool did_submit_write() const { return write_submitted; }
+
+    /**
+     * Take FILE_BUFFER and mark write_submitted under client_lock without
+     * calling write_trunc. Used by ZeroCopyClient to snapshot inode fields,
+     * unlock, then submit unencrypted writes off client_lock.
+     */
+    void arm_buffer_cap();
+
+    /**
+     * Async RMW failed before is_ready_to_finish (iofinish never runs).
+     * Drop the get() from read_modify_write and delete the unused iofinish.
+     * No-op if the completion was already armed.
+     */
+    void cancel_unarmed_iofinish();
 
     int read_modify_write(Context *iofinish);
 
@@ -2425,6 +2463,35 @@ private:
   // Completes the OSD reads of non-blocking sync reads
   // (C_Read_Sync_NonBlocking), which may wait for an MDS reply.
   Finisher nonblocking_read_finisher;
+  // Delivers ZeroCopyClient user I/O callbacks. Must not share
+  // objecter_finisher: a callback that blocks in get_caps() during an Fb
+  // revoke would stall C_ZC_Write completions that put the Fb the MDS needs.
+  Finisher zerocopy_finisher;
+
+  /**
+   * Per-inode gate so ZeroCopyClient FSCrypt writes do not overlap RMW of the
+   * same encrypted block. Protected by client_lock. waiting entries are
+   * std::function<void()> that restart a queued write under client_lock.
+   * Complements fscrypt_write_mutexes (held across WriteEncMgr lifetime for
+   * classic and ZC encrypted RMW).
+   */
+  struct ZCFsCryptWriteGate {
+    bool inflight = false;
+    std::list<std::function<void()>> waiting;
+  };
+
+  std::map<inodeno_t, ZCFsCryptWriteGate> zc_fscrypt_write_gates;
+
+  /**
+   * Per-inode mutex serializing encrypted WriteEncMgr RMW (classic ll_write
+   * and ZC). Map is guarded by fscrypt_write_mutexes_lock; never acquire a
+   * per-inode mutex while holding client_lock (completions may need
+   * client_lock while a writer holds the per-inode mutex).
+   */
+  ceph::mutex fscrypt_write_mutexes_lock =
+      ceph::make_mutex("Client::fscrypt_write_mutexes_lock");
+  std::map<inodeno_t, std::shared_ptr<ceph::mutex>> fscrypt_write_mutexes;
+  std::shared_ptr<ceph::mutex> get_fscrypt_write_mutex(inodeno_t ino);
 
   ceph::coarse_mono_time last_cap_renew;
 

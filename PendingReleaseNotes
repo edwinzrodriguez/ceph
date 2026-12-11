@@ -169,6 +169,17 @@
   limits the number of concurrent background fetches.  This reduces latency in
   large directories while retaining cache warmth for hot directories.
 
+* CephFS / libcephfs: Added a ZeroCopy async I/O API. 
+  New public header ``cephfs/ceph_buffer.h`` (installed with libcephfs-devel) provides
+  ``ceph_bufferlist`` helpers (``alloc``, ``to_iovec``) and
+  ``ceph_ll_async_read`` / ``ceph_ll_async_write``. 
+  The API is Filer-only: with ``client_oc`` enabled (the default), submit returns
+  ``-EOPNOTSUPP``, so callers must set ``client_oc=false`` on the ZeroCopy mount.
+  Encrypted (FSCrypt) files are supported end-to-end. 
+  Bump ``LIBCEPHFS_VER_MINOR`` to ``2`` so callers can detect the update.
+  ``cephfs-tool bench --zero-copy`` for testing and benchmarking (also requires
+  ``--client-oc 0``). 
+
 * BlueStore: The data cache budget is now split among the cache shards by the
   bytes each shard holds (new option ``bluestore_cache_data_shard_weighted``,
   default ``true``). A placement group always uses the same shard, so the even
