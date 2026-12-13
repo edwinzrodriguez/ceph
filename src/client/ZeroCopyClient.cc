@@ -162,7 +162,6 @@ public:
     lat -= started;
     c->subvolume_tracker->add_metric(
         ino, SimpleIOMetric{false, lat, static_cast<uint32_t>(bytes)});
-    ++c->nr_read_request;
     c->update_io_stat_read(lat);
   }
 
