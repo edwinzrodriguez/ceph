@@ -21436,6 +21436,10 @@ int Client::get_perf_counters(bufferlist *outbl) {
     return -ENOTCONN;
   }
 
+  // Per-CPU I/O slots are folded into the logger on tick(); fold them here
+  // too so a local dump (ceph_get_perf_counters / asok) sees current rdops.
+  update_io_stat_logger();
+
   ceph::bufferlist inbl;
   std::ostringstream err;
   std::vector<std::string> cmd{
