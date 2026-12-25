@@ -22,6 +22,7 @@
 #include "auth/Crypto.h"
 #include "client/Client.h"
 #include "client/Inode.h"
+#include "client/ZcBufferPool.h"
 #include "client/ZeroCopyClient.h"
 #include "common/Cond.h"
 #include "common/async/context_pool.h"
@@ -2400,6 +2401,37 @@ extern "C" ceph_bufferlist* ceph_bufferlist_alloc(size_t len)
   }
   out->ownership = ceph::BufferOwnership::Allocated;
   return out;
+}
+
+extern "C" int ceph_buffer_pool_get_stats(struct ceph_buffer_pool_stats* out)
+{
+  if (!out) {
+    return -EINVAL;
+  }
+  *out = {};
+  auto pool = ceph::zc_buffer_pool_get();
+  if (!pool) {
+    return 0;
+  }
+  const auto s = pool->get_stats();
+  out->enabled = 1;
+  out->in_use_bytes = s.in_use_bytes;
+  out->cached_bytes = s.cached_bytes;
+  out->max_bytes = s.max_bytes;
+  out->max_cached_bytes = s.max_cached_bytes;
+  out->hits = s.hits;
+  out->misses = s.misses;
+  out->fallbacks = s.fallbacks;
+  out->free_os = s.free_os;
+  return 0;
+}
+
+extern "C" int ceph_buffer_pool_configure(int enabled, uint64_t max_bytes,
+                                          uint64_t max_cached_bytes)
+{
+  ceph::zc_buffer_pool_configure(enabled != 0, max_bytes, max_cached_bytes,
+                                 nullptr, {});
+  return 0;
 }
 
 extern "C" int ceph_ll_async_read(struct ceph_mount_info* cmount, struct Fh* fh,

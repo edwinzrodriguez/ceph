@@ -106,6 +106,7 @@ using namespace std::literals::string_view_literals;
 #include "include/random.h"
 
 #include "Client.h"
+#include "ZcBufferPool.h"
 #include "Inode.h"
 #include "Dentry.h"
 #include "Delegation.h"
@@ -849,6 +850,21 @@ void Client::_finish_init()
     plb.add_time_avg(l_c_fscrypt_dec_lat, "fscrypt_dec_lat", "Decryption time");
     plb.add_time_avg(l_c_fscrypt_rd_lat, "fscrypt_rd_lat", "Overall fscrypt read latency");
     plb.add_time_avg(l_c_fscrypt_wr_lat, "fscrypt_wr_lat", "Overall fscrypt write latency");
+    plb.add_u64_counter(l_c_zc_pool_hit, "zc_pool_hit",
+                        "ZC Allocated buffer pool freelist hits");
+    plb.add_u64_counter(l_c_zc_pool_miss, "zc_pool_miss",
+                        "ZC Allocated buffer pool grows under max_bytes");
+    plb.add_u64_counter(
+        l_c_zc_pool_fallback, "zc_pool_fallback",
+        "ZC Allocated alloc_buffers fell back to create_page_aligned");
+    plb.add_u64_counter(l_c_zc_pool_free_os, "zc_pool_free_os",
+                        "ZC pool slabs freed to OS (over max_cached_bytes)");
+    plb.add_u64(l_c_zc_pool_in_use_bytes, "zc_pool_in_use_bytes",
+                "ZC pool bytes currently checked out", NULL, 0,
+                unit_t(UNIT_BYTES));
+    plb.add_u64(l_c_zc_pool_cached_bytes, "zc_pool_cached_bytes",
+                "ZC pool bytes retained on freelists", NULL, 0,
+                unit_t(UNIT_BYTES));
     logger.reset(plb.create_perf_counters());
     cct->get_perfcounters_collection()->add(logger.get());
 
@@ -868,6 +884,8 @@ void Client::_finish_init()
     readahead_logger.reset(ralb.create_perf_counters());
     cct->get_perfcounters_collection()->add(readahead_logger.get());
   }
+
+  refresh_zc_buffer_pool();
 
   cct->_conf.add_observer(this);
 
@@ -1000,6 +1018,11 @@ void Client::shutdown()
   zerocopy_finisher.wait_for_empty();
   zerocopy_finisher.stop();
 
+  // Global pool outlives this Client; only drop our perf-dump binding.
+  if (logger) {
+    ceph::zc_buffer_pool_unbind_logger(logger.get());
+  }
+
   if (logger) {
     cct->get_perfcounters_collection()->remove(logger.get());
     logger.reset();
@@ -1008,6 +1031,25 @@ void Client::shutdown()
     cct->get_perfcounters_collection()->remove(readahead_logger.get());
     readahead_logger.reset();
   }
+}
+
+void Client::refresh_zc_buffer_pool()
+{
+  const bool enabled = cct->_conf.get_val<bool>("client_zc_buffer_pool");
+  const uint64_t max_bytes =
+      cct->_conf.get_val<Option::size_t>("client_zc_buffer_pool_max_bytes");
+  const uint64_t max_cached = cct->_conf.get_val<Option::size_t>(
+      "client_zc_buffer_pool_max_cached_bytes");
+
+  ceph::ZcBufferPool::PerfIds ids;
+  ids.hit = l_c_zc_pool_hit;
+  ids.miss = l_c_zc_pool_miss;
+  ids.fallback = l_c_zc_pool_fallback;
+  ids.free_os = l_c_zc_pool_free_os;
+  ids.in_use_bytes = l_c_zc_pool_in_use_bytes;
+  ids.cached_bytes = l_c_zc_pool_cached_bytes;
+  ceph::zc_buffer_pool_configure(enabled, max_bytes, max_cached, logger.get(),
+                                 ids);
 }
 
 void Client::update_io_stat_metadata(utime_t latency) {
@@ -21483,6 +21525,9 @@ std::vector<std::string> Client::get_tracked_keys() const noexcept
     "client_quota",
     "client_respect_subvolume_snapshot_visibility",
     "client_write_combine_max",
+    "client_zc_buffer_pool",
+    "client_zc_buffer_pool_max_bytes",
+    "client_zc_buffer_pool_max_cached_bytes",
     "fuse_default_permissions"
   });
   static_assert(std::is_sorted(begin(as_sv), end(as_sv)));
@@ -21494,82 +21539,95 @@ void Client::handle_conf_change(const ConfigProxy& conf,
 {
   ldout(cct, 20) << "got conf changes: " << changed << dendl;
 
-  std::scoped_lock lock(client_lock);
+  bool refresh_pool = false;
+  {
+    std::scoped_lock lock(client_lock);
 
-  if (changed.count("client_permissions")) {
-    client_permissions = cct->_conf.get_val<bool>("client_permissions");
+    if (changed.count("client_permissions")) {
+      client_permissions = cct->_conf.get_val<bool>("client_permissions");
+    }
+    if (changed.count("fuse_default_permissions")) {
+      fuse_default_permissions = cct->_conf.get_val<bool>("fuse_default_permissions");
+    }
+    if (changed.count("client_cache_mid")) {
+      lru.lru_set_midpoint(cct->_conf->client_cache_mid);
+    }
+    if (changed.count("client_acl_type")) {
+      acl_type = NO_ACL;
+      if (cct->_conf->client_acl_type == "posix_acl")
+	acl_type = POSIX_ACL;
+    }
+    if (changed.count("client_alternate_name_visible")) {
+      alternate_name_visible = cct->_conf.get_val<bool>("client_alternate_name_visible");
+    }
+    if (changed.count("client_oc_size")) {
+      oc_call_all([&](ObjectCacher *oc) { oc->set_max_size(cct->_conf->client_oc_size); });
+    }
+    if (changed.count("client_oc_max_objects")) {
+      oc_call_all([&](ObjectCacher *oc) { oc->set_max_objects(cct->_conf->client_oc_max_objects); });
+    }
+    if (changed.count("client_oc_max_dirty")) {
+      oc_call_all([&](ObjectCacher *oc) { oc->set_max_dirty(cct->_conf->client_oc_max_dirty); });
+    }
+    if (changed.count("client_oc_target_dirty")) {
+      oc_call_all([&](ObjectCacher *oc) { oc->set_target_dirty(cct->_conf->client_oc_target_dirty); });
+    }
+    if (changed.count("client_oc_max_dirty_age")) {
+      oc_call_all([&](ObjectCacher *oc) { oc->set_max_dirty_age(cct->_conf->client_oc_max_dirty_age); });
+    }
+    if (changed.count("client_collect_and_send_global_metrics")) {
+      _collect_and_send_global_metrics = cct->_conf.get_val<bool>(
+	"client_collect_and_send_global_metrics");
+    }
+    if (changed.count("client_caps_release_delay")) {
+      caps_release_delay = cct->_conf.get_val<std::chrono::seconds>(
+	"client_caps_release_delay");
+    }
+    if (changed.count("client_mount_timeout")) {
+      mount_timeout = cct->_conf.get_val<std::chrono::seconds>(
+	"client_mount_timeout");
+    }
+    if (changed.count("client_inject_write_delay_secs")) {
+      injected_write_delay_secs = std::chrono::duration<int>(
+	cct->_conf.get_val<std::chrono::seconds>("client_inject_write_delay_secs")).count();
+    }
+    if (changed.count("client_respect_subvolume_snapshot_visibility")) {
+      respect_subvolume_snapshot_visibility = cct->_conf.get_val<bool>(
+	"client_respect_subvolume_snapshot_visibility");
+    }
+    if (changed.count("client_zc_buffer_pool") ||
+	changed.count("client_zc_buffer_pool_max_bytes") ||
+	changed.count("client_zc_buffer_pool_max_cached_bytes")) {
+      // Refresh after dropping client_lock: pool freelist free must not run
+      // under it (matches alloc_buffers / ~pooled_raw).
+      refresh_pool = true;
+    }
+    if (changed.count("client_fscrypt_as")) {
+      fscrypt_as = cct->_conf.get_val<bool>(
+	"client_fscrypt_as");
+    }
+    if (changed.count("client_inode_lock_reader_slots") ||
+	changed.count("client_inode_lock_spread_after") ||
+	changed.count("client_lock_max_spinners") ||
+	changed.count("client_lock_spin_tries") ||
+	changed.count("client_oc_max_dirty") ||
+	changed.count("client_oc_flush_batch") ||
+	changed.count("client_oc_flush_min_age") ||
+	changed.count("client_oc_max_woken_writers") ||
+	changed.count("client_oc_max_writeback") ||
+	changed.count("client_oc_read_gate_retries") ||
+	changed.count("client_write_combine_max")) {
+      _apply_tuning();
+    }
+    if (changed.count("client_force_lazyio")) {
+      force_lazyio = cct->_conf.get_val<bool>("client_force_lazyio");
+    }
+    if (changed.count("client_quota")) {
+      quota_enabled = cct->_conf.get_val<bool>("client_quota");
+    }
   }
-  if (changed.count("fuse_default_permissions")) {
-    fuse_default_permissions = cct->_conf.get_val<bool>("fuse_default_permissions");
-  }
-  if (changed.count("client_cache_mid")) {
-    lru.lru_set_midpoint(cct->_conf->client_cache_mid);
-  }
-  if (changed.count("client_acl_type")) {
-    acl_type = NO_ACL;
-    if (cct->_conf->client_acl_type == "posix_acl")
-      acl_type = POSIX_ACL;
-  }
-  if (changed.count("client_alternate_name_visible")) {
-    alternate_name_visible = cct->_conf.get_val<bool>("client_alternate_name_visible");
-  }
-  if (changed.count("client_oc_size")) {
-    oc_call_all([&](ObjectCacher *oc) { oc->set_max_size(cct->_conf->client_oc_size); });
-  }
-  if (changed.count("client_oc_max_objects")) {
-    oc_call_all([&](ObjectCacher *oc) { oc->set_max_objects(cct->_conf->client_oc_max_objects); });
-  }
-  if (changed.count("client_oc_max_dirty")) {
-    oc_call_all([&](ObjectCacher *oc) { oc->set_max_dirty(cct->_conf->client_oc_max_dirty); });
-  }
-  if (changed.count("client_oc_target_dirty")) {
-    oc_call_all([&](ObjectCacher *oc) { oc->set_target_dirty(cct->_conf->client_oc_target_dirty); });
-  }
-  if (changed.count("client_oc_max_dirty_age")) {
-    oc_call_all([&](ObjectCacher *oc) { oc->set_max_dirty_age(cct->_conf->client_oc_max_dirty_age); });
-  }
-  if (changed.count("client_collect_and_send_global_metrics")) {
-    _collect_and_send_global_metrics = cct->_conf.get_val<bool>(
-      "client_collect_and_send_global_metrics");
-  }
-  if (changed.count("client_caps_release_delay")) {
-    caps_release_delay = cct->_conf.get_val<std::chrono::seconds>(
-      "client_caps_release_delay");
-  }
-  if (changed.count("client_mount_timeout")) {
-    mount_timeout = cct->_conf.get_val<std::chrono::seconds>(
-      "client_mount_timeout");
-  }
-  if (changed.count("client_inject_write_delay_secs")) {
-    injected_write_delay_secs = std::chrono::duration<int>(
-      cct->_conf.get_val<std::chrono::seconds>("client_inject_write_delay_secs")).count();
-  }
-  if (changed.count("client_respect_subvolume_snapshot_visibility")) {
-    respect_subvolume_snapshot_visibility = cct->_conf.get_val<bool>(
-      "client_respect_subvolume_snapshot_visibility");
-  }
-  if (changed.count("client_fscrypt_as")) {
-    fscrypt_as = cct->_conf.get_val<bool>(
-      "client_fscrypt_as");
-  }
-  if (changed.count("client_inode_lock_reader_slots") ||
-      changed.count("client_inode_lock_spread_after") ||
-      changed.count("client_lock_max_spinners") ||
-      changed.count("client_lock_spin_tries") ||
-      changed.count("client_oc_max_dirty") ||
-      changed.count("client_oc_flush_batch") ||
-      changed.count("client_oc_flush_min_age") ||
-      changed.count("client_oc_max_woken_writers") ||
-      changed.count("client_oc_max_writeback") ||
-      changed.count("client_oc_read_gate_retries") ||
-      changed.count("client_write_combine_max")) {
-    _apply_tuning();
-  }
-  if (changed.count("client_force_lazyio")) {
-    force_lazyio = cct->_conf.get_val<bool>("client_force_lazyio");
-  }
-  if (changed.count("client_quota")) {
-    quota_enabled = cct->_conf.get_val<bool>("client_quota");
+  if (refresh_pool) {
+    refresh_zc_buffer_pool();
   }
 }
 

@@ -104,6 +104,9 @@ public:
    * ptr so FSAL can map with one iovec under IOV_MAX.
    * Returns an empty list if @p len exceeds what @c buffer::create_page_aligned
    * can represent (@c unsigned max).
+   *
+   * Uses the process-global ZcBufferPool when @c client_zc_buffer_pool is
+   * enabled (create_page_aligned fallback when the pool is empty at max).
    */
   static bufferlist alloc_buffers(size_t len);
 

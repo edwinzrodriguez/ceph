@@ -1,6 +1,7 @@
 if(${WITH_CEPHFS})
   add_executable(unittest_zerocopy_client_buffer
     zerocopy_client_buffer.cc
+    zc_buffer_pool.cc
     $<TARGET_OBJECTS:unit-main>
     )
   add_ceph_unittest(unittest_zerocopy_client_buffer)

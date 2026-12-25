@@ -465,6 +465,42 @@ options:
   flags:
   - runtime
   with_legacy: true
+- name: client_zc_buffer_pool
+  type: bool
+  level: advanced
+  desc: Enable page-aligned buffer pool for ZeroCopyClient Allocated writes
+  fmt_desc: When true, ``ceph_bufferlist_alloc`` / ``ZeroCopyClient::alloc_buffers``
+    use a process-global page-aligned slab pool instead of calling
+    ``posix_memalign`` on every WRITE. The pool is shared across mounts so
+    NFS-Ganesha can allocate before the export is known. Disabled by default.
+  default: false
+  services:
+  - mds_client
+  flags:
+  - runtime
+- name: client_zc_buffer_pool_max_bytes
+  type: size
+  level: advanced
+  desc: Maximum bytes held by the ZC buffer pool (in-use plus cached)
+  fmt_desc: Hard cap on pooled slab memory (outstanding plus freelist). When
+    the freelist is empty and this limit is reached, allocation falls back to
+    ``create_page_aligned``. ``0`` means unlimited growth.
+  default: 1_G
+  services:
+  - mds_client
+  flags:
+  - runtime
+- name: client_zc_buffer_pool_max_cached_bytes
+  type: size
+  level: advanced
+  desc: Maximum idle bytes retained on ZC buffer pool freelists
+  fmt_desc: Cap on freelist retention when buffers are returned. Excess slabs
+    are freed to the OS. ``0`` means never cache (always free on release).
+  default: 256_M
+  services:
+  - mds_client
+  flags:
+  - runtime
 - name: client_debug_getattr_caps
   type: bool
   level: dev

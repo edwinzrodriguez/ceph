@@ -25,6 +25,7 @@
 #include "client/ClientSnapRealm.h"
 #include "client/Fh.h"
 #include "client/Inode.h"
+#include "client/ZcBufferPool.h"
 #include "common/Clock.h"
 #include "common/Cond.h"
 #include "common/Finisher.h"
@@ -680,14 +681,24 @@ bufferlist ZeroCopyClient::alloc_buffers(size_t len)
   if (len == 0) {
     return bl;
   }
-  // create_page_aligned takes unsigned; oversize would truncate and assert.
-  // Return empty so the C API can yield NULL instead of aborting the process.
+  // create_page_aligned / pooled slabs take unsigned; oversize would truncate
+  // and assert. Return empty so the C API can yield NULL instead of aborting.
   if (!fits_buffer_raw_len(len)) {
     return bl;
   }
-  // One page-aligned raw of exact @p len: base is CEPH_PAGE_SIZE-aligned for
-  // readv/DMA; length matches the WRITE so to_iovec yields a single segment
+  // One page-aligned raw: base is CEPH_PAGE_SIZE-aligned for readv/DMA;
+  // visible length matches the WRITE so to_iovec yields a single segment
   // (FSAL IOV_MAX-friendly).
+  if (auto pool = zc_buffer_pool_get()) {
+    if (auto raw = pool->acquire(len)) {
+      bufferptr p(std::move(raw));
+      p.set_length(len);
+      bl.push_back(std::move(p));
+      ceph_assert(bl.length() == len);
+      return bl;
+    }
+    pool->note_fallback();
+  }
   bl.push_back(bufferptr(buffer::create_page_aligned(len)));
   ceph_assert(bl.length() == len);
   return bl;
