@@ -99,6 +99,23 @@ uint64_t zc_client_rdops(struct ceph_mount_info* cmount)
   return rdops;
 }
 
+void zc_expect_payload(ceph_bufferlist* rbl, const std::string& expected)
+{
+  ASSERT_NE(nullptr, rbl);
+  ASSERT_EQ(expected.size(), ceph_bufferlist_length(rbl));
+  struct iovec riov[16];
+  int niov = ceph_bufferlist_to_iovec(rbl, riov, 16);
+  ASSERT_GT(niov, 0);
+  size_t pos = 0;
+  for (int i = 0; i < niov; ++i) {
+    ASSERT_LE(pos + riov[i].iov_len, expected.size());
+    EXPECT_EQ(0, std::memcmp(expected.data() + pos, riov[i].iov_base,
+                             riov[i].iov_len));
+    pos += riov[i].iov_len;
+  }
+  EXPECT_EQ(expected.size(), pos);
+}
+
 } // namespace
 
 TEST(LibCephFS, ZeroCopyLibcephfsVersion)
@@ -501,6 +518,202 @@ TEST(LibCephFS, ZeroCopyRejectsUnknownFlags)
 
   ASSERT_EQ(0, ceph_ll_close(cmount, fh));
   ASSERT_EQ(0, ceph_ll_unlink(cmount, root, filename, perms));
+  ASSERT_EQ(0, ceph_unmount(cmount));
+  ceph_shutdown(cmount);
+}
+
+namespace {
+
+uint64_t zc_pool_counter(struct ceph_mount_info* cmount, const char* name)
+{
+  char* perf_dump = nullptr;
+  int len = ceph_get_perf_counters(cmount, &perf_dump);
+  if (len <= 0 || !perf_dump) {
+    return 0;
+  }
+  JSONParser jp;
+  uint64_t val = 0;
+  if (jp.parse(perf_dump, len)) {
+    JSONDecoder::decode_json(name, val, jp.find_obj("client"));
+  }
+  free(perf_dump);
+  return val;
+}
+
+int mount_with_zc_pool(struct ceph_mount_info** cmount, const char* max_bytes,
+                       const char* max_cached)
+{
+  int r = ceph_create(cmount, NULL);
+  if (r < 0) {
+    return r;
+  }
+  r = ceph_conf_read_file(*cmount, NULL);
+  if (r < 0) {
+    return r;
+  }
+  r = ceph_conf_parse_env(*cmount, NULL);
+  if (r < 0) {
+    return r;
+  }
+  r = ceph_conf_set(*cmount, "client_oc", "false");
+  if (r < 0) {
+    return r;
+  }
+  r = ceph_conf_set(*cmount, "client_zc_buffer_pool", "true");
+  if (r < 0) {
+    return r;
+  }
+  r = ceph_conf_set(*cmount, "client_zc_buffer_pool_max_bytes", max_bytes);
+  if (r < 0) {
+    return r;
+  }
+  r = ceph_conf_set(*cmount, "client_zc_buffer_pool_max_cached_bytes",
+                    max_cached);
+  if (r < 0) {
+    return r;
+  }
+  return ceph_mount(*cmount, "/");
+}
+
+} // namespace
+
+TEST(LibCephFS, ZeroCopyBufferPoolConfigureApi)
+{
+  // No mount required: Ganesha can enable before export selection.
+  ASSERT_EQ(0, ceph_buffer_pool_configure(1, 1048576, 262144));
+
+  struct ceph_buffer_pool_stats st{};
+  ASSERT_EQ(0, ceph_buffer_pool_get_stats(&st));
+  EXPECT_EQ(1, st.enabled);
+  EXPECT_EQ(1048576u, st.max_bytes);
+  EXPECT_EQ(262144u, st.max_cached_bytes);
+
+  constexpr size_t len = 4096;
+  ceph_bufferlist* a = ceph_bufferlist_alloc(len);
+  ASSERT_NE(nullptr, a);
+  ASSERT_EQ(0, ceph_buffer_pool_get_stats(&st));
+  EXPECT_EQ(4096u, st.in_use_bytes);
+  EXPECT_EQ(1u, st.misses);
+  ceph_bufferlist_put(a);
+
+  ASSERT_EQ(0, ceph_buffer_pool_get_stats(&st));
+  EXPECT_EQ(0u, st.in_use_bytes);
+  EXPECT_EQ(4096u, st.cached_bytes);
+
+  ASSERT_EQ(0, ceph_buffer_pool_configure(0, 0, 0));
+  ASSERT_EQ(0, ceph_buffer_pool_get_stats(&st));
+  EXPECT_EQ(0, st.enabled);
+
+  EXPECT_EQ(-EINVAL, ceph_buffer_pool_get_stats(nullptr));
+}
+
+TEST(LibCephFS, ZeroCopyBufferPoolGetStats)
+{
+  struct ceph_mount_info* cmount = nullptr;
+  ASSERT_EQ(0, mount_with_zc_pool(&cmount, "1048576", "262144"));
+
+  struct ceph_buffer_pool_stats st{};
+  ASSERT_EQ(0, ceph_buffer_pool_get_stats(&st));
+  EXPECT_EQ(1, st.enabled);
+  EXPECT_EQ(1048576u, st.max_bytes);
+  EXPECT_EQ(262144u, st.max_cached_bytes);
+  EXPECT_EQ(0u, st.in_use_bytes);
+  EXPECT_EQ(0u, st.cached_bytes);
+
+  constexpr size_t len = 4096;
+  // Global pool: alloc needs no cmount / export.
+  ceph_bufferlist* a = ceph_bufferlist_alloc(len);
+  ASSERT_NE(nullptr, a);
+  ASSERT_EQ(0, ceph_buffer_pool_get_stats(&st));
+  EXPECT_EQ(4096u, st.in_use_bytes);
+  EXPECT_GE(st.misses, 1u);
+  ceph_bufferlist_put(a);
+
+  ASSERT_EQ(0, ceph_buffer_pool_get_stats(&st));
+  EXPECT_EQ(0u, st.in_use_bytes);
+  EXPECT_EQ(4096u, st.cached_bytes);
+
+  EXPECT_EQ(-EINVAL, ceph_buffer_pool_get_stats(nullptr));
+
+  ASSERT_EQ(0, ceph_unmount(cmount));
+  ceph_shutdown(cmount);
+}
+
+TEST(LibCephFS, ZeroCopyBufferPoolHitAndWrite)
+{
+  struct ceph_mount_info* cmount = nullptr;
+  // 1MiB caps: enough for a few 4KiB slabs.
+  ASSERT_EQ(0, mount_with_zc_pool(&cmount, "1048576", "1048576"));
+
+  constexpr size_t len = 4096;
+  ceph_bufferlist* a = ceph_bufferlist_alloc(len);
+  ASSERT_NE(nullptr, a);
+  ceph_bufferlist_put(a);
+
+  ceph_bufferlist* b = ceph_bufferlist_alloc(len);
+  ASSERT_NE(nullptr, b);
+  EXPECT_GE(zc_pool_counter(cmount, "zc_pool_hit"), 1u);
+  EXPECT_GE(zc_pool_counter(cmount, "zc_pool_miss"), 1u);
+  struct ceph_buffer_pool_stats st{};
+  ASSERT_EQ(0, ceph_buffer_pool_get_stats(&st));
+  EXPECT_GE(st.hits, 1u);
+  EXPECT_GE(st.misses, 1u);
+
+  UserPerm* perms = ceph_mount_perms(cmount);
+  Inode* root = nullptr;
+  ASSERT_EQ(0, ceph_ll_lookup_root(cmount, &root));
+  char filename[256];
+  sprintf(filename, "test_libcephfs_zc_pool_write_%u", getpid());
+  Inode* file = nullptr;
+  Fh* fh = nullptr;
+  struct ceph_statx stx;
+  ASSERT_EQ(0, ceph_ll_create(cmount, root, filename, 0666,
+                              O_RDWR | O_CREAT | O_TRUNC, &file, &fh, &stx, 0,
+                              0, perms));
+
+  struct iovec wiov[1];
+  ASSERT_EQ(1, ceph_bufferlist_to_iovec(b, wiov, 1));
+  std::memset(wiov[0].iov_base, 0xa5, len);
+  std::string expected(static_cast<char*>(wiov[0].iov_base), len);
+
+  ZcWait wwait;
+  struct ceph_io_completion wcomp{zc_io_cb, &wwait};
+  ASSERT_EQ(0, ceph_ll_async_write(cmount, fh, 0, b, 0, &wcomp));
+  ASSERT_EQ(static_cast<int64_t>(len), wwait.wait());
+
+  ZcWait rwait;
+  struct ceph_io_completion rcomp{zc_io_cb, &rwait};
+  ASSERT_EQ(0, ceph_ll_async_read(cmount, fh, 0, len, 0, &rcomp));
+  ASSERT_EQ(static_cast<int64_t>(len), rwait.wait());
+  zc_expect_payload(rwait.data, expected);
+  ceph_bufferlist_put(rwait.data);
+
+  ASSERT_EQ(0, ceph_ll_close(cmount, fh));
+  ASSERT_EQ(0, ceph_ll_unlink(cmount, root, filename, perms));
+  ASSERT_EQ(0, ceph_unmount(cmount));
+  ceph_shutdown(cmount);
+}
+
+TEST(LibCephFS, ZeroCopyBufferPoolMaxFallback)
+{
+  struct ceph_mount_info* cmount = nullptr;
+  // Cap at one 4KiB slab; second concurrent alloc must fall back.
+  ASSERT_EQ(0, mount_with_zc_pool(&cmount, "4096", "4096"));
+
+  constexpr size_t len = 4096;
+  ceph_bufferlist* a = ceph_bufferlist_alloc(len);
+  ASSERT_NE(nullptr, a);
+  ceph_bufferlist* b = ceph_bufferlist_alloc(len);
+  ASSERT_NE(nullptr, b);
+  EXPECT_GE(zc_pool_counter(cmount, "zc_pool_fallback"), 1u);
+  struct ceph_buffer_pool_stats st{};
+  ASSERT_EQ(0, ceph_buffer_pool_get_stats(&st));
+  EXPECT_GE(st.fallbacks, 1u);
+  EXPECT_EQ(len, ceph_bufferlist_length(a));
+  EXPECT_EQ(len, ceph_bufferlist_length(b));
+  ceph_bufferlist_put(a);
+  ceph_bufferlist_put(b);
+
   ASSERT_EQ(0, ceph_unmount(cmount));
   ceph_shutdown(cmount);
 }

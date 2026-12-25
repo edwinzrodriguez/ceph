@@ -21,6 +21,7 @@
 
 namespace ceph {
 class ZeroCopyClient;
+class ZcBufferPool;
 class C_ZC_Read;
 class C_ZC_Write;
 class C_ZC_Fsync;
@@ -180,6 +181,12 @@ enum {
   l_c_fscrypt_dec_lat,
   l_c_fscrypt_rd_lat,
   l_c_fscrypt_wr_lat,
+  l_c_zc_pool_hit,
+  l_c_zc_pool_miss,
+  l_c_zc_pool_fallback,
+  l_c_zc_pool_free_os,
+  l_c_zc_pool_in_use_bytes,
+  l_c_zc_pool_cached_bytes,
   l_c_last,
 };
 
@@ -1176,6 +1183,8 @@ public:
 
   std::unique_ptr<PerfCounters> logger;
   std::unique_ptr<PerfCounters> readahead_logger;
+  /// Apply this Client's conf to the process-global ZC buffer pool.
+  void refresh_zc_buffer_pool();
   std::atomic<uint64_t> aio_in_flight{0};
   std::atomic<uint64_t> sync_in_flight{0};
   std::unique_ptr<MDSMap> mdsmap;

@@ -1,6 +1,7 @@
 set(libclient_srcs
   Client.cc
   ZeroCopyClient.cc
+  ZcBufferPool.cc
   Dentry.cc
   Fh.cc
   Inode.cc

@@ -46,7 +46,9 @@ struct Fh;
  *   pages before submit.
  *
  * WRITE path for Ganesha ZC: @c ceph_bufferlist_alloc for Ceph-owned
- * page-aligned pages, fill via to_iovec, then ceph_ll_async_write.
+ * page-aligned pages (process-global ZC buffer pool when
+ * @c client_zc_buffer_pool is enabled), fill via to_iovec, then
+ * ceph_ll_async_write.
  *
  * This is the C surface for zero-copy I/O (Filer → Objecter).
  */
@@ -70,8 +72,57 @@ int ceph_bufferlist_to_iovec(const ceph_bufferlist* bl, struct iovec* iov,
  * pages, then ceph_ll_async_write consumes the handle.
  * Returns NULL if @p len cannot be represented in a single buffer::raw
  * (length greater than UINT_MAX, e.g. 4 GiB on 32-bit unsigned platforms).
+ *
+ * Uses the process-global ZC buffer pool when @c client_zc_buffer_pool is
+ * enabled on a mounted Client (configured at Client init / conf change).
+ * Safe to call before the NFS export / cmount is known.
  */
 ceph_bufferlist* ceph_bufferlist_alloc(size_t len);
+
+/**
+ * Utilization snapshot of the process-global ZC Allocated buffer pool.
+ *
+ * For NFS-Ganesha / cephfs_tool reports. Values are a relaxed atomic read;
+ * @c enabled is 0 when @c client_zc_buffer_pool is off or no pool exists.
+ * @c max_bytes 0 means unlimited growth; @c max_cached_bytes 0 means never
+ * retain idle slabs. @c fallbacks counts allocs that used create_page_aligned
+ * because the pool could not grow further.
+ */
+struct ceph_buffer_pool_stats {
+  uint8_t enabled;
+  uint64_t in_use_bytes;
+  uint64_t cached_bytes;
+  uint64_t max_bytes;
+  uint64_t max_cached_bytes;
+  uint64_t hits;
+  uint64_t misses;
+  uint64_t fallbacks;
+  uint64_t free_os;
+};
+
+/**
+ * Fill @p out with the current process-global ZC buffer pool stats.
+ * @return 0 on success, -EINVAL if @p out is NULL.
+ * When the pool is disabled, returns 0 with @c enabled == 0 and zeroed fields.
+ */
+int ceph_buffer_pool_get_stats(struct ceph_buffer_pool_stats* out);
+
+/**
+ * Enable or disable the process-global ZC Allocated buffer pool.
+ *
+ * Independent of any cmount/export so NFS-Ganesha can control pooling before
+ * I/O. Non-zero @p enabled creates or updates the pool; zero disables it
+ * (outstanding pooled buffers still release safely; new allocs use
+ * create_page_aligned). @p max_bytes 0 = unlimited growth; @p max_cached_bytes
+ * 0 = never retain idle slabs.
+ *
+ * Also applied automatically from Client conf (@c client_zc_buffer_pool*).
+ * Last configure wins if both conf and this API are used.
+ *
+ * @return 0 on success.
+ */
+int ceph_buffer_pool_configure(int enabled, uint64_t max_bytes,
+                               uint64_t max_cached_bytes);
 
 /**
  * Completion for @c ceph_ll_async_read / @c ceph_ll_async_write.
